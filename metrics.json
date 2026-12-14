@@ -1,0 +1,10 @@
+{
+  "test_accuracy": 0.9543750286102295,
+  "answered_fraction": 0.9856250286102295,
+  "accuracy_when_answered": 0.9638554453849792,
+  "recall_glioma": 0.8899999856948853,
+  "recall_meningioma": 0.9375,
+  "recall_notumor": 0.9975000023841858,
+  "recall_pituitary": 0.9925000071525574,
+  "tumours_called_no_tumour": 0.027499999850988388
+}
