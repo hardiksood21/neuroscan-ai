@@ -1,10 +1,9 @@
 """Shared by train.py and app.py, so both prepare images the same way."""
-import base64
 import io
 import numpy as np
 import torch
 import torch.nn as nn
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageOps
 from torchvision import models, transforms
 
 CLASSES = ["glioma", "meningioma", "notumor", "pituitary"]
@@ -20,12 +19,18 @@ def load_medical_image(file_obj) -> Image.Image:
             import pydicom
             ds = pydicom.dcmread(file_obj)
             arr = ds.pixel_array.astype(np.float32)
-            # Normalize 12/16-bit MRI intensities to 0-255
             arr = (arr - arr.min()) / (arr.max() - arr.min() + 1e-8) * 255.0
             return Image.fromarray(arr.astype(np.uint8)).convert("RGB")
         except ImportError as exc:
             raise RuntimeError("Install 'pydicom' to read .dcm files.") from exc
     return Image.open(file_obj)
+
+
+def apply_windowing(img: Image.Image, contrast: float = 1.0, brightness: float = 1.0) -> Image.Image:
+    """Simulates radiological window width/level adjustments for visual inspection."""
+    out = ImageEnhance.Contrast(img).enhance(contrast)
+    out = ImageEnhance.Brightness(out).enhance(brightness)
+    return out
 
 
 def crop_brain(img: Image.Image, threshold: int = 15) -> Image.Image:
@@ -60,21 +65,37 @@ def looks_like_mri(img: Image.Image) -> bool:
     return bool(colour < 12 and np.median(corners) < 50)
 
 
-def gradcam(model: nn.Module, x: torch.Tensor, class_index: int) -> np.ndarray:
-    """Heat map (same size as x, 0 to 1) for one image tensor of shape 1x3xHxW."""
+def predict_with_tta(model: nn.Module, image: Image.Image, temperature: float, use_tta: bool = True) -> torch.Tensor:
+    """Runs calibrated inference, optionally averaging original + horizontal flip (TTA)."""
+    model.eval()
+    x_orig = to_tensor(image).unsqueeze(0)
+    with torch.no_grad():
+        probs_orig = torch.softmax(model(x_orig) / temperature, dim=1)[0]
+        if not use_tta:
+            return probs_orig
+        x_flip = to_tensor(ImageOps.mirror(image)).unsqueeze(0)
+        probs_flip = torch.softmax(model(x_flip) / temperature, dim=1)[0]
+        return 0.5 * (probs_orig + probs_flip)
+
+
+def gradcam_plus_plus(model: nn.Module, x: torch.Tensor, class_index: int) -> np.ndarray:
+    """Grad-CAM++ heatmap (0 to 1) using second-order gradients for tighter tumour focus."""
     model.eval()
     with torch.no_grad():
         f = model.features(x)
     f = f.requires_grad_(True)
     logits = model.classifier(torch.flatten(model.avgpool(f), 1))
-    (grad,) = torch.autograd.grad(logits[0, class_index], f)
-    cam = torch.relu((grad.mean((2, 3), keepdim=True) * f).sum(1, keepdim=True))
+    score = logits[0, class_index]
+
+    (grad,) = torch.autograd.grad(score, f, retain_graph=True)
+    grad_2 = grad.pow(2)
+    grad_3 = grad.pow(3)
+
+    spatial_sum = f.sum(dim=(2, 3), keepdim=True)
+    denom = 2.0 * grad_2 + spatial_sum * grad_3 + 1e-8
+    alpha = grad_2 / denom
+    weights = (alpha * torch.relu(grad)).sum(dim=(2, 3), keepdim=True)
+
+    cam = torch.relu((weights * f).sum(dim=1, keepdim=True))
     cam = nn.functional.interpolate(cam, size=x.shape[2:], mode="bilinear", align_corners=False)[0, 0]
     return (cam / (cam.max() + 1e-8)).detach().cpu().numpy()
-
-
-def pil_to_base64(img: Image.Image) -> str:
-    """Converts a PIL image to a base64 PNG string for HTML report embedding."""
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("utf-8")
